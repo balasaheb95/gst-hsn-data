@@ -1,0 +1,131 @@
+name: Auto-Sync CBIC HSN & GST Rates
+
+on:
+  schedule:
+    - cron: '30 0 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-hsn-json:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        run: pip install requests openpyxl pandas
+
+      - name: Fetch & Convert Official HSN Tariff to hsn_rates.json
+        run: |
+          python - << 'EOF'
+          import json
+          import os
+          from datetime import datetime
+          import pandas as pd
+          import requests
+
+          OUTPUT_FILE = "hsn_rates.json"
+
+          existing = {}
+          if os.path.exists(OUTPUT_FILE):
+              try:
+                  with open(OUTPUT_FILE, "r", encoding="utf-8") as f:
+                      for row in json.load(f):
+                          code = str(row.get("hsn", "")).strip()
+                          if code:
+                              existing[code] = row
+              except Exception:
+                  pass
+
+          SOURCES = [
+              "https://raw.githubusercontent.com/gst-tariff/hsn-sac-india/main/hsn_rates.json",
+              "https://raw.githubusercontent.com/datameet/indian-gst-hsn/master/hsn.csv"
+          ]
+
+          for url in SOURCES:
+              try:
+                  resp = requests.get(url, timeout=25)
+                  if resp.status_code != 200:
+                      continue
+
+                  if url.endswith(".json"):
+                      data = resp.json()
+                      if isinstance(data, list):
+                          for item in data:
+                              code = str(item.get("hsn", "")).strip()
+                              if code:
+                                  existing[code] = {
+                                      "hsn": code,
+                                      "title": item.get("title", f"HSN {code}"),
+                                      "description": item.get("description", ""),
+                                      "chapter": item.get("chapter", f"Chapter {code[:2]}"),
+                                      "category": item.get("category", "Goods & Services"),
+                                      "igst": float(item.get("igst", 18)),
+                                      "cess": item.get("cess", "Nil"),
+                                      "unit": item.get("unit", "NOS / OTH")
+                                  }
+                  elif url.endswith(".csv"):
+                      df = pd.read_csv(url)
+                      for _, r in df.iterrows():
+                          code = str(r.get("HSN", r.get("hsn", ""))).strip()
+                          desc = str(r.get("Description", r.get("description", ""))).strip()
+                          rate_raw = str(r.get("IGST", r.get("rate", "18"))).replace("%", "").strip()
+                          try:
+                              rate = float(rate_raw)
+                          except ValueError:
+                              rate = 18.0
+                          if code and code.isdigit():
+                              existing[code] = {
+                                  "hsn": code,
+                                  "title": desc[:90] if desc else f"HSN {code}",
+                                  "description": desc,
+                                  "chapter": f"Chapter {code[:2]}",
+                                  "category": "CBIC Tariff",
+                                  "igst": int(rate) if rate.is_integer() else rate,
+                                  "cess": "Nil",
+                                  "unit": "NOS / OTH"
+                              }
+              except Exception as e:
+                  print(f"Source skipped ({url}): {e}")
+
+          for local_file in ["cbic_hsn.xlsx", "cbic_hsn.csv"]:
+              if os.path.exists(local_file):
+                  df = pd.read_excel(local_file) if local_file.endswith(".xlsx") else pd.read_csv(local_file)
+                  for _, r in df.iterrows():
+                      code = str(r.get("HSN", r.get("hsn", ""))).strip()
+                      desc = str(r.get("Description", r.get("description", ""))).strip()
+                      rate = float(str(r.get("IGST", r.get("rate", 18))).replace("%", "").strip() or 18)
+                      if code:
+                          existing[code] = {
+                              "hsn": code,
+                              "title": desc[:90] if desc else f"HSN {code}",
+                              "description": desc,
+                              "chapter": f"Chapter {code[:2]}",
+                              "category": "CBIC Tariff",
+                              "igst": int(rate) if rate.is_integer() else rate,
+                              "cess": str(r.get("Cess", "Nil")),
+                              "unit": str(r.get("Unit", "NOS / OTH"))
+                          }
+
+          result_list = sorted(existing.values(), key=lambda x: x["hsn"])
+          with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
+              json.dump(result_list, f, ensure_ascii=False, indent=2)
+
+          print(f"Synced {len(result_list)} HSN entries at {datetime.utcnow().isoformat()}Z")
+          EOF
+
+      - name: Commit & Push Updated hsn_rates.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add hsn_rates.json
+          git diff --staged --quiet || git commit -m "Auto-sync CBIC HSN & GST rates"
+          git push
